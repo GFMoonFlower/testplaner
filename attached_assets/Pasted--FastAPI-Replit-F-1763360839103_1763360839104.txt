@@ -1,0 +1,477 @@
+«Построй планировщик загрузки тестировщиков (FastAPI) на Replit»
+
+Цель: создать рабочее приложение FastAPI (Python) — «планировщик загрузки тестовых стендов» с минимальным фронтендом (опционально Streamlit / React), использовать SQLite (удобно для Replit), SQLAlchemy, выполнить полную реализацию планировщика/алгоритма и дать тестовые данные + инструкции запуска. Приложение должно уметь: вычислять время теста по входным параметрам, распределять партии по стендам, учитывать рабочие часы (08:00–17:00), 4 минуты смены на каждую единицу, поддерживать параллельную обработку заказа на нескольких стендах, пересчёт (replan), пометку завершения блока, экспорт CSV и live-обновления через WebSocket.
+
+1. Общие требования / ожидания
+
+Язык: Python 3.11+
+
+Фреймворк: FastAPI
+
+ORM: SQLAlchemy (1.4+ с asyncio не обязателен; можно синхронный)
+
+БД: SQLite (файл app/db.sqlite3) — для Replit это просто и надежно
+
+Веб-сервер: uvicorn (development: uvicorn app.main:app --reload --host 0.0.0.0 --port 3000)
+
+Проект должен быть готов к запуску на Replit (requirements.txt + .replit config)
+
+Документация: автодок Swagger /redoc (FastAPI)
+
+Репозиторий: структура файловая, подробно указана ниже
+
+Код должен быть читаем, с комментариями и простыми юнит-тестами (pytest) для планировщика
+
+2. Структура проекта (точно создайте такую)
+replit-root/
+├─ .replit
+├─ requirements.txt
+├─ README.md
+├─ app/
+│  ├─ __init__.py
+│  ├─ main.py
+│  ├─ config.py
+│  ├─ database.py
+│  ├─ models.py
+│  ├─ schemas.py
+│  ├─ crud.py
+│  ├─ scheduler.py
+│  ├─ api/
+│  │   ├─ __init__.py
+│  │   ├─ orders.py
+│  │   ├─ testers.py
+│  │   ├─ assignments.py
+│  ├─ utils.py
+│  └─ seed.py
+├─ frontend/                # опционально (либо streamlit_app.py в корне)
+│  ├─ package.json
+│  └─ src/...
+├─ tests/
+│  ├─ test_scheduler.py
+└─ .env
+
+3. requirements.txt (точный набор)
+fastapi==0.99.0
+uvicorn[standard]==0.22.0
+SQLAlchemy==1.4.49
+alembic==1.11.1
+pydantic==2.7.0
+python-dotenv==1.0.0
+pytest==7.4.2
+requests==2.32.0
+python-multipart==0.0.6
+aiofiles==23.1.0
+passlib[bcrypt]==1.8.0
+pyjwt==2.8.0
+pandas==2.2.3
+websockets==11.0.3
+
+
+(если используете async SQLAlchemy, откорректируйте зависимости)
+
+4. .replit (для автозапуска)
+run = "bash -lc 'uvicorn app.main:app --host 0.0.0.0 --port 3000 --reload'"
+
+5. config.py (переменные)
+
+Рабочие часы: WORK_DAY_START = "08:00", WORK_DAY_END = "17:00", WORK_DAYS = [0,1,2,3,4] (0=понедельник)
+
+T_setup_minutes = 4
+
+Default k_CV per chemistry — словарь
+
+JWT_SECRET (для auth)
+
+Пример:
+
+from datetime import time
+
+WORK_DAY_START = "08:00"
+WORK_DAY_END = "17:00"
+WORK_DAYS = [0,1,2,3,4]  # Mon-Fri
+T_SETUP_MINUTES = 4
+DEFAULT_K_CV = {
+    "Li-ion": 1.3,
+    "LFP": 1.2,
+    "LiPo": 1.35,
+    "LTO": 1.1,
+}
+
+6. database.py (SQLAlchemy + session)
+
+Использовать SQLite file db.sqlite3
+
+Создать engine, SessionLocal() и Base = declarative_base()
+
+Функция get_db() для dependency injection
+
+7. models.py (точные поля)
+
+Создать SQLAlchemy модели:
+
+Tester
+
+class Tester(Base):
+    __tablename__ = "testers"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, unique=True, index=True)
+    max_voltage = Column(Float)
+    max_current = Column(Float)
+    group_type = Column(String)  # e.g., "60V100A"
+    free_from_time = Column(DateTime, nullable=False)
+    status = Column(String, default="active")  # active / maintenance
+
+
+Order
+
+class Order(Base):
+    __tablename__ = "orders"
+    id = Column(Integer, primary_key=True, index=True)
+    customer = Column(String)
+    model = Column(String)
+    cell_type = Column(String)
+    capacity_Ah = Column(Float)
+    I_charge = Column(Float)
+    I_discharge = Column(Float)
+    k_CV = Column(Float)  # if null, use default from config
+    quantity = Column(Integer)
+    priority = Column(Integer, default=100)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    status = Column(String, default="queued")  # queued/running/completed/cancelled
+
+
+Assignment
+
+class Assignment(Base):
+    __tablename__ = "assignments"
+    id = Column(Integer, primary_key=True, index=True)
+    order_id = Column(Integer, ForeignKey("orders.id"), nullable=False)
+    tester_id = Column(Integer, ForeignKey("testers.id"), nullable=False)
+    unit_index = Column(Integer)  # e.g., 1..N
+    start_time = Column(DateTime)
+    end_time = Column(DateTime)
+    actual_start = Column(DateTime, nullable=True)
+    actual_end = Column(DateTime, nullable=True)
+    state = Column(String, default="planned")  # planned/running/completed/failed
+    note = Column(String, nullable=True)
+
+
+Добавьте индексы по tester_id, order_id, state.
+
+8. schemas.py (Pydantic модели)
+
+Опишите схемы для входа/выхода (OrderCreate, TesterCreate, AssignmentOut etc.) — обязательно использовать model_config = {"from_attributes": True} для Pydantic v2.
+
+9. crud.py — базовые операции
+
+Реализовать функции:
+
+create/get testers
+
+create/get orders
+
+create/get assignments
+
+update assignment state and actual times
+
+helper: get_compatible_testers(order) — фильтрует по voltage/current/status
+
+Все методы должны работать с сессией SQLAlchemy.
+
+10. scheduler.py — сердце системы (детально)
+
+Создать функцию schedule_order(db: Session, order: Order, max_parallel: Optional[int] = None) которая:
+
+Основные шаги:
+
+Рассчитать T_single и T_effective_unit (в минутах):
+
+T_charge = (capacity_Ah / I_charge) * 60 * k_CV
+T_discharge = (capacity_Ah / I_discharge) * 60
+T_storage = (0.5 * capacity_Ah / I_charge) * 60
+T_single = T_charge + 20 + T_discharge + 20 + T_storage
+T_effective = T_single + T_SETUP_MINUTES
+
+
+— если I_charge или I_discharge = 0 — вернуть ошибку валидации.
+
+Получить список подходящих стендов (crud.get_compatible_testers). Сортировать по free_from_time (ASC).
+
+Алгоритм распределения (greedy):
+
+remaining = order.quantity
+
+while remaining > 0:
+
+for each tester in pool:
+
+if remaining == 0: break
+
+start = max(tester.free_from_time, now_or_work_start(tester.free_from_time))
+
+start = align_to_working_hours(start) # если вне рабочего времени — сдвинуть на nächster рабочий слот
+
+end = advance_working_time(start, T_effective, WORK_DAY_START, WORK_DAY_END, WORK_DAYS)
+
+создать запись Assignment(order_id, tester_id, unit_index, start, end, state="planned")
+
+обновить tester.free_from_time = end
+
+remaining -= 1
+
+advance_working_time(start_datetime, minutes, work_start_str, work_end_str, work_days):
+
+Реализовать функцию, которая добавляет minutes в пределах рабочих окон, прерываясь в конце смены и продолжая на следующий рабочий день в WORK_DAY_START.
+
+Пример: если start 16:00 и добавляем 180 минут, то 60 минут идут до 17:00, дальше 120 минут на следующий рабочий день начиная 08:00 => end = next_day 10:00.
+
+Обработка приоритетов:
+
+При priority < existing — можно предложить API replan чтобы вставить срочный заказ и сместить планы с более низким приоритетом. Реализация: POST /schedule/replan пересчитывает все queued и planned заказы в порядке priority ASC (меньше = выше приоритет).
+
+Атомарность:
+
+Оборачивать планирование в транзакцию, чтобы при ошибке откатывалось.
+
+Обновление free_from_time в базе (persist).
+
+Возвращаем структуру плана: list of assignments + summary start=min(start_time) end=max(end_time) total_hours estimate.
+
+11. API роуты (api/orders.py, testers.py, assignments.py)
+orders.py
+
+POST /orders — создаёт заказ, валидация, вызывает scheduler.schedule_order, возвращает прогноз + assignments
+
+GET /orders — список
+
+GET /orders/{id} — детализация + assignments
+
+POST /orders/{id}/cancel — отмена заказа (меняет status и очищает/перепланирует занятые слоты если нужно)
+
+testers.py
+
+POST /testers — добавить тестер
+
+GET /testers — список с free_from_time
+
+POST /testers/{id}/set_maintenance — поставить/убрать maintenance и триггер replan
+
+assignments.py
+
+GET /assignments — фильтры
+
+POST /assignments/{id}/complete — оператор нажимает завершить (записывает actual_end, state=completed); в ответ backend может обновить free_from_time если фактическое время меньше/больше ожиданий
+
+POST /schedule/replan — полный пересчёт всех queued/planned заказов (приоритеты и текущее состояние стендов учитываются)
+
+12. WebSocket (live updates)
+
+В main.py добавить endpoint /ws для WebSocket (FastAPI) — сервер будет шлать события: assignment_created, assignment_updated, assignment_completed, replan_done. Клиент подписывается для live Gantt обновлений.
+
+13. Экспорт CSV / Отчёты
+
+Endpoint GET /reports/order/{order_id}/csv — собирает все assignments и возвращает CSV (pandas to_csv in-memory).
+
+Endpoint GET /reports/schedule/csv?from=...&to=... — экспорт по диапазону.
+
+14. Auth (JWT) — коротко
+
+Реализовать базовую JWT авторизацию (users table необязателен, можно seed одного admin пользователя)
+
+Защитить endpoints: создание/перепланирование/назначения — требуют role manager/admin, operators — могут завершать задания.
+
+Для Replit dev можно упростить: env var DEV_MODE = True отключает auth.
+
+15. seed.py — заполнить тестовыми данными
+
+Добавить 52 тестера 60V100A и 8 тестера 120V50A, их free_from_time = today at 08:00
+
+Добавить 5 демонстрационных заказов разного размера и химии
+
+Endpoint /seed опционально для быстрой инициализации (в dev only)
+
+16. frontend (быстрое решение для Replit)
+
+Два варианта:
+
+A) Streamlit (быстро, разворачивается прямо в Replit веб-интерфейсе)
+
+Файл streamlit_app.py в корне:
+
+форма добавления заказа (все поля)
+
+таблица тестеров + свободные времена
+
+Gantt-подобная визуализация (с помощью st_aggrid или st.pyplot с matplotlib)
+
+polling / ws not required (refresh button)
+
+Преимущество: мизер усилий, можно видеть всё в браузере.
+
+B) React (более полный)
+
+Отдельная папка frontend с CRA / Vite, вызовы fetch к FastAPI, Gantt библиотека vis-timeline или dhtmlx-gantt.
+
+Для Replit можно начально опубликовать backend, а фронтенд запускать локально.
+
+Рекомендация для старта: сделать Streamlit прототип, затем заменить на React.
+
+17. Тесты (tests/test_scheduler.py)
+
+Юнит-тесты для advance_working_time() с кейсами: в пределах дня, переход через вечер, переход через выходные, большой T > нескольких дней.
+
+Тест для schedule_order() с набором тестеров и заказа на N units — проверяет, что assignments распределены по свободным временам и что суммарное количество равно quantity.
+
+18. Примеры curl для тестирования
+
+Добавить тестера:
+
+curl -X POST "http://localhost:3000/testers" -H "Content-Type: application/json" -d '{"name":"T-1","max_voltage":60,"max_current":100,"group_type":"60V100A"}'
+
+
+Создать заказ:
+
+curl -X POST "http://localhost:3000/orders" -H "Content-Type: application/json" -d '{
+ "customer":"ACME",
+ "model":"Pack-A",
+ "cell_type":"Li-ion",
+ "capacity_Ah":3.0,
+ "I_charge":1.0,
+ "I_discharge":1.0,
+ "k_CV":1.3,
+ "quantity":5
+}'
+
+
+Просмотреть назначения:
+
+curl "http://localhost:3000/assignments?order_id=1"
+
+19. Edge-cases & robustness
+
+Валидация: I_charge / I_discharge не должны быть нулевыми. capacity_Ah > 0.
+
+Если нет подходящих стендов — возвращать 400 с объяснением.
+
+Если заказ требует тока/напряжения выше возможностей — reject.
+
+Обработка поломок: тестер может быть помечен maintenance — все связанные будущие planned задачи должны быть перепланированы (POST /schedule/replan).
+
+Перезапуск сервера: free_from_time хранится в DB, поэтому при рестарте данные не теряются.
+
+20. Производительность / масштабирование
+
+Для Replit / начального использования SQLite нормален. Для продакшена — Postgres.
+
+Если большое количество единиц (тысячи) — не создавать assignment на каждую единицу, а создавать блоки (например block_size=10) с unit_count — оптимизация хранилища. Можно позже добавить.
+
+21. Развёртывание / запуск на Replit (инструкции)
+
+Создать новый Repl -> Python.
+
+Вставить файлы согласно структуре.
+
+Установить requirements.txt (Replit делает это автоматически).
+
+Запустить (.replit запустит uvicorn).
+
+Открыть https://<repl>.repl.co/docs для Swagger.
+
+В /seed endpoint — инициализировать тестовые данные (dev only).
+
+22. Безопасность
+
+Не храните секреты в репозитории; использовать .env и python-dotenv.
+
+В проде — включить HTTPS, лимитировать CORS.
+
+Ограничьте доступ к replan/cancel endpoints ролями.
+
+23. Что ещё «можно добавить» (фичи на будущее)
+
+UI для ручного вмешательства в расписание (drag&drop на Gantt).
+
+Расчёт загрузки и KPI: процент простаивающих стендов, среднее время ожидания заказа.
+
+Интеграция с Nextcloud/OnlyOffice для хранения отчётов (PDF).
+
+Webhooks на Slack/Telegram при старте/окончании заказа.
+
+Симулятор «what-if» — если добавить N дополнительных стендов — как изменится время.
+
+24. Пакет deliverables (что ожидать по завершении)
+
+Полный репозиторий на Replit (код backend + streamlit prototyping UI)
+
+README с инструкциями запуска и curl-примерами
+
+seed data и тесты
+
+Postman collection (опционально)
+
+краткий отчет о том, как перейти в продакшн (Postgres, Docker Compose)
+
+25. Дополнительно — пример важного вспомогательного кода (псевдо/реальный код)
+
+advance_working_time (пример реализация — вставьте в scheduler.py)
+
+from datetime import datetime, timedelta, time
+import pytz
+
+def str_to_time(s):
+    h,m = map(int, s.split(":"))
+    return time(hour=h, minute=m)
+
+WORK_START = str_to_time(WORK_DAY_START)
+WORK_END = str_to_time(WORK_DAY_END)
+
+def is_workday(dt):
+    return dt.weekday() in WORK_DAYS
+
+def next_work_start(dt):
+    # if dt is within work hours and workday -> return dt
+    # else return next datetime at WORK_START
+    if is_workday(dt) and WORK_START <= dt.time() < WORK_END:
+        return dt
+    # move to today's start if before start
+    if is_workday(dt) and dt.time() < WORK_START:
+        return dt.replace(hour=WORK_START.hour, minute=WORK_START.minute, second=0, microsecond=0)
+    # otherwise move to next day
+    next_day = dt + timedelta(days=1)
+    while not is_workday(next_day):
+        next_day += timedelta(days=1)
+    return next_day.replace(hour=WORK_START.hour, minute=WORK_START.minute, second=0, microsecond=0)
+
+def advance_working_time(start_dt: datetime, minutes: float) -> datetime:
+    remaining = int(minutes)
+    cur = next_work_start(start_dt)
+    while remaining > 0:
+        end_of_shift = cur.replace(hour=WORK_END.hour, minute=WORK_END.minute, second=0, microsecond=0)
+        available = int((end_of_shift - cur).total_seconds() // 60)
+        if available <= 0:
+            # move to next workday start
+            cur = next_work_start(cur + timedelta(days=1))
+            continue
+        take = min(available, remaining)
+        cur = cur + timedelta(minutes=take)
+        remaining -= take
+        if remaining > 0:
+            # jump to next workday start
+            cur = next_work_start(cur + timedelta(seconds=1))
+    return cur
+
+26. Final note (порядок работы на Replit — пошагово)
+
+Создать проект, загрузить структуру и requirements.txt
+
+Создать database.py, models.py, выполнить инициализацию базы (Base.metadata.create_all) либо endpoint /init
+
+Написать и протестировать advance_working_time и simple scheduler unit-tests
+
+Реализовать CRUD endpoints и тестировать через Swagger
+
+Добавить WebSocket и seed данные
+
+Сделать Streamlit UI для быстрого тестирования
+
+Добавить auth (опционально) и экспорт CSV
